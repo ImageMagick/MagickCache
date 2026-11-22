@@ -22,13 +22,13 @@
 %                               March 2021                                    %
 %                                                                             %
 %                                                                             %
-%  Copyright 1999-2021 ImageMagick Studio LLC, a non-profit organization      %
-%  dedicated to making software imaging solutions freely available.           %
+%  Copyright 1999 ImageMagick Studio LLC, a non-profit organization dedicated %
+%  to making software imaging solutions freely available.                     %
 %                                                                             %
 %  You may not use this file except in compliance with the License.  You may  %
 %  obtain a copy of the License at                                            %
 %                                                                             %
-%    https://imagemagick.org/script/license.php                               %
+%    https://imagemagick.org/license                                          %
 %                                                                             %
 %  Unless required by applicable law or agreed to in writing, software        %
 %  distributed under the License is distributed on an "AS IS" BASIS,          %
@@ -40,7 +40,7 @@
 %
 %  The MagickCache provides secure methods and tools to cache images, image
 %  sequences, video, audio or metadata in a local folder. Any content is
-%  memory-mapped for efficient retrieval.  Additional efficiences are possible
+%  memory-mapped for efficient retrieval.  Additional efficiencies are possible
 %  by retrieving a portion of an image.  Content can persist or you can assign
 %  a time-to-live (TTL) to automatically expire content when the TTL is
 %  exceeded. MagickCache supports virtually unlimited content upwards of
@@ -92,8 +92,10 @@ static MagickBooleanType ExpireResources(MagickCache *cache,
   status=IsMagickCacheResourceExpired(cache,resource);
   if (status != MagickFalse)
     {
-      (*count)++;
-      return(DeleteMagickCacheResource(cache,resource));
+      status=DeleteMagickCacheResource(cache,resource);
+      if (status != MagickFalse)
+        (*count)++;
+      return(status);
     }
   return(MagickTrue);
 }
@@ -113,7 +115,7 @@ static MagickBooleanType IdentifyResources(MagickCache *cache,
   return(status);
 }
 
-static void MagickCacheUsage(int argc,char **argv)
+static void MagickCacheUsage(char **argv,const int exit_status)
 {
   (void) fprintf(stdout,"Version: %s\n",GetMagickCacheVersion((size_t *) NULL));
   (void) fprintf(stdout,"Copyright: %s\n\n",GetMagickCacheCopyright());
@@ -124,13 +126,14 @@ static void MagickCacheUsage(int argc,char **argv)
     " [-extract geometry] [-ttl seconds] get path iri filename\n",*argv);
   (void) fprintf(stdout,"Usage: %s [-passkey filename] [-passphrase filename]"
     " [-ttl seconds] put path iri filename\n",*argv);
-  exit(0);
+  exit(exit_status);
 }
 
 static MagickBooleanType MagickCacheCLI(int argc,char **argv,
   ExceptionInfo *exception)
 {
 #define MagickCacheExit(exception) \
+do \
 { \
   CatchException(exception); \
   if (passphrase != (StringInfo *) NULL) \
@@ -144,24 +147,40 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
   if (message != (char *) NULL) \
     message=DestroyString(message); \
   return(MagickFalse); \
-}
-#define ThrowMagickCacheException(cache) \
+} while (0)
+#define ReportMagickCacheException(cache) \
+do \
 { \
   description=GetMagickCacheException(cache,&severity); \
-  (void) FormatLocaleFile(stderr,"%s %s %lu %s\n",GetMagickModule(), \
-    description); \
-  description=(char *) DestroyString(description); \
-  MagickCacheExit(exception); \
-}
-#define ThrowMagickCacheResourceException(cache,resource) \
+  if (description != (char *) NULL) \
+    { \
+      (void) FormatLocaleFile(stderr,"%s %s %lu %s\n",GetMagickModule(), \
+        description); \
+      description=(char *) DestroyString(description); \
+    } \
+} while (0)
+#define ThrowMagickCacheException(cache) \
+do \
 { \
-  ThrowMagickCacheException(cache); \
-  description=GetMagickCacheResourceException(resource,&severity); \
-  (void) FormatLocaleFile(stderr,"%s %s %lu %s\n",GetMagickModule(), \
-    description); \
-  description=(char *) DestroyString(description); \
+  ReportMagickCacheException(cache); \
   MagickCacheExit(exception); \
-}
+} while (0)
+#define ThrowMagickCacheResourceException(cache,resource) \
+do \
+{ \
+  ReportMagickCacheException(cache); \
+  if ((resource) != (MagickCacheResource *) NULL) \
+    { \
+      description=GetMagickCacheResourceException(resource,&severity); \
+      if (description != (char *) NULL) \
+        { \
+          (void) FormatLocaleFile(stderr,"%s %s %lu %s\n",GetMagickModule(), \
+            description); \
+          description=(char *) DestroyString(description); \
+        } \
+    } \
+  MagickCacheExit(exception); \
+} while (0)
 
   char
     *description = (char *) NULL,
@@ -210,16 +229,26 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
     ttl = 0;
 
   if (argc < 2)
-    MagickCacheUsage(argc,argv);
+    MagickCacheUsage(argv,0);
+  if ((argc == 2) && ((LocaleCompare(argv[1],"-help") == 0) ||
+      (LocaleCompare(argv[1],"--help") == 0)))
+    MagickCacheUsage(argv,0);
   for ( ; i < (argc-1); i++)
   {
     if (*argv[i] != '-')
       break;
+    /*
+      Every option takes a value, and the function and path must still follow.
+    */
+    if ((i+4) > argc)
+      MagickCacheUsage(argv,1);
     if (LocaleCompare(argv[i],"-passkey") == 0)
       {
         /*
           Protect your cache repository and its resources with a passkey.
         */
+        if (passkey != (StringInfo *) NULL)
+          passkey=DestroyStringInfo(passkey);
         passkey=FileToStringInfo(argv[++i],~0UL,exception);
         if (passkey == (StringInfo *) NULL)
           {
@@ -229,58 +258,100 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
             MagickCacheExit(exception);
           }
       }
-    if (LocaleCompare(argv[i],"-passphrase") == 0)
-      {
-        /*
-          Protect your image by scrambling its content.
-        */
-        passphrase=FileToStringInfo(argv[++i],~0UL,exception);
-        if (passphrase == (StringInfo *) NULL)
+    else
+      if (LocaleCompare(argv[i],"-passphrase") == 0)
+        {
+          /*
+            Protect your image by scrambling its content.
+          */
+          if (passphrase != (StringInfo *) NULL)
+            passphrase=DestroyStringInfo(passphrase);
+          passphrase=FileToStringInfo(argv[++i],~0UL,exception);
+          if (passphrase == (StringInfo *) NULL)
+            {
+              message=GetExceptionMessage(errno);
+              (void) ThrowMagickException(exception,GetMagickModule(),
+                OptionError,"unable to read passphrase","`%s': %s",argv[i],
+                message);
+              MagickCacheExit(exception);
+            }
+        }
+      else
+        if (LocaleCompare(argv[i],"-ttl") == 0)
           {
-            message=GetExceptionMessage(errno);
-            (void) ThrowMagickException(exception,GetMagickModule(),OptionError,
-              "unable to read passphrase","`%s': %s",argv[i],message);
-            MagickCacheExit(exception);
-          }
-      }
-    if (LocaleCompare(argv[i],"-ttl") == 0)
-      {
-        char
-          *q;
+            char
+              *q;
 
-        /*
-          Time to live, absolute or relative, e.g. 1440, 2 hours, 3 days, ...
-        */
-        ttl=(time_t) InterpretLocaleValue(argv[++i],&q);
-        if (q != argv[i])
-          {
-            while (isspace((int) ((unsigned char) *q)) != 0)
-              q++;
-            if (LocaleNCompare(q,"second",6) == 0)
-              ttl*=1;
-            if (LocaleNCompare(q,"minute",6) == 0)
-              ttl*=60;
-            if (LocaleNCompare(q,"hour",4) == 0)
-              ttl*=3600;
-            if (LocaleNCompare(q,"day",3) == 0)
-              ttl*=86400;
-            if (LocaleNCompare(q,"week",4) == 0)
-              ttl*=604800;
-            if (LocaleNCompare(q,"month",5) == 0)
-              ttl*=2628000;
-            if (LocaleNCompare(q,"year",4) == 0)
-              ttl*=31536000;
+            MagickBooleanType
+              valid;
+
+            /*
+              Time to live, absolute or relative, e.g. 1440, 2 hours, 3 days.
+            */
+            ttl=(time_t) InterpretLocaleValue(argv[++i],&q);
+            valid=((q != argv[i]) && (ttl >= 0)) ? MagickTrue : MagickFalse;
+            if (valid != MagickFalse)
+              {
+                while (isspace((int) ((unsigned char) *q)) != 0)
+                  q++;
+                if (*q == '\0')
+                  ttl*=1;
+                else
+                  if (LocaleNCompare(q,"second",6) == 0)
+                    ttl*=1;
+                  else
+                    if (LocaleNCompare(q,"minute",6) == 0)
+                      ttl*=60;
+                    else
+                      if (LocaleNCompare(q,"hour",4) == 0)
+                        ttl*=3600;
+                      else
+                        if (LocaleNCompare(q,"day",3) == 0)
+                          ttl*=86400;
+                        else
+                          if (LocaleNCompare(q,"week",4) == 0)
+                            ttl*=604800;
+                          else
+                            if (LocaleNCompare(q,"month",5) == 0)
+                              ttl*=2628000;
+                            else
+                              if (LocaleNCompare(q,"year",4) == 0)
+                                ttl*=31536000;
+                              else
+                                valid=MagickFalse;
+              }
+            if (valid == MagickFalse)
+              {
+                (void) ThrowMagickException(exception,GetMagickModule(),
+                  OptionError,"invalid time-to-live","`%s'",argv[i]);
+                MagickCacheExit(exception);
+              }
           }
-      }
-    if (LocaleCompare(argv[i],"-extract") == 0)
-      extract=argv[++i];
+        else
+          if (LocaleCompare(argv[i],"-extract") == 0)
+            extract=argv[++i];
+          else
+            {
+              (void) ThrowMagickException(exception,GetMagickModule(),
+                OptionError,"unrecognized option","`%s'",argv[i]);
+              MagickCacheExit(exception);
+            }
   }
-  if (i == (argc-1))
-    MagickCacheUsage(argc,argv);
+  if (i >= (argc-1))
+    MagickCacheUsage(argv,1);
   function=argv[i];
-  if (i == (argc-1))
-    MagickCacheUsage(argc,argv);
   path=argv[++i];
+  if ((LocaleCompare(function,"create") != 0) &&
+      (LocaleCompare(function,"delete") != 0) &&
+      (LocaleCompare(function,"expire") != 0) &&
+      (LocaleCompare(function,"identify") != 0) &&
+      (LocaleCompare(function,"get") != 0) &&
+      (LocaleCompare(function,"put") != 0))
+    {
+      (void) ThrowMagickException(exception,GetMagickModule(),OptionError,
+        "unrecognized magick cache function","`%s'",function);
+      MagickCacheExit(exception);
+    }
   if (LocaleCompare(function,"create") == 0)
     {
       /*
@@ -294,6 +365,10 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
             "unable to create magick cache","`%s': %s",path,message);
           MagickCacheExit(exception);
         }
+      if (passphrase != (StringInfo *) NULL)
+        passphrase=DestroyStringInfo(passphrase);
+      if (passkey != (StringInfo *) NULL)
+        passkey=DestroyStringInfo(passkey);
       return(MagickTrue);
     }
   cache=AcquireMagickCache(path,passkey);
@@ -305,9 +380,15 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
       MagickCacheExit(exception);
     }
   if (i == (argc-1))
-    MagickCacheUsage(argc,argv);
+    MagickCacheUsage(argv,1);
   iri=argv[++i];
   resource=AcquireMagickCacheResource(cache,iri);
+  if (resource == (MagickCacheResource *) NULL)
+    {
+      (void) ThrowMagickException(exception,GetMagickModule(),OptionError,
+        "unable to acquire resource","`%s'",iri);
+      ThrowMagickCacheException(cache);
+    }
   SetMagickCacheResourceTTL(resource,ttl);
   type=GetMagickCacheResourceType(resource);
   if ((LocaleCompare(function,"delete") != 0) &&
@@ -321,9 +402,11 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
           ThrowMagickCacheResourceException(cache,resource);
         }
       if (i == (argc-1))
-        MagickCacheUsage(argc,argv);
+        MagickCacheUsage(argv,1);
       filename=argv[++i];
     }
+  if (i != (argc-1))
+    MagickCacheUsage(argv,1);
   status=MagickTrue;
   switch (*function)
   {
@@ -337,10 +420,16 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
           ssize_t count = 0;
           status=IterateMagickCacheResources(cache,iri,&count,DeleteResources);
           (void) fprintf(stderr,"deleted %g resources\n",(double) count);
+          if (status == MagickFalse)
+            {
+              (void) ThrowMagickException(exception,GetMagickModule(),
+                OptionError,"unable to delete resources","`%s'",iri);
+              ThrowMagickCacheResourceException(cache,resource);
+            }
           break;
         }
       (void) ThrowMagickException(exception,GetMagickModule(),OptionError,
-        "unrecognized magick cache function","`%s'",filename);
+        "unrecognized magick cache function","`%s'",function);
       ThrowMagickCacheResourceException(cache,resource);
     }
     case 'e':
@@ -353,10 +442,16 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
           ssize_t count = 0;
           status=IterateMagickCacheResources(cache,iri,&count,ExpireResources);
           (void) fprintf(stderr,"expired %g resources\n",(double) count);
+          if (status == MagickFalse)
+            {
+              (void) ThrowMagickException(exception,GetMagickModule(),
+                OptionError,"unable to expire resources","`%s'",iri);
+              ThrowMagickCacheResourceException(cache,resource);
+            }
           break;
         }
       (void) ThrowMagickException(exception,GetMagickModule(),OptionError,
-        "unrecognized magick cache function","`%s'",filename);
+        "unrecognized magick cache function","`%s'",function);
       ThrowMagickCacheResourceException(cache,resource);
     }
     case 'g':
@@ -391,20 +486,28 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
                   status=MagickFalse;
                   break;
                 }
-              image_info=AcquireImageInfo();
               write_image=CloneImageList(image,exception);
+              if (write_image == (Image *) NULL)
+                {
+                  status=MagickFalse;
+                  break;
+                }
               if (passphrase != (StringInfo *) NULL)
                 status=PasskeyDecipherImage(write_image,passphrase,exception);
               if (status != MagickFalse)
-                status=WriteImages(image_info,write_image,filename,exception);
+                {
+                  image_info=AcquireImageInfo();
+                  status=WriteImages(image_info,write_image,filename,
+                    exception);
+                  image_info=DestroyImageInfo(image_info);
+                }
               write_image=DestroyImageList(write_image);
-              image_info=DestroyImageInfo(image_info);
               break;
             }
             case MetaResourceType:
             {
               meta=GetMagickCacheResourceMeta(cache,resource);
-              if (meta == (void *) NULL)
+              if (meta == (const char *) NULL)
                 {
                   status=MagickFalse;
                   break;
@@ -416,6 +519,7 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
             {
               (void) ThrowMagickException(exception,GetMagickModule(),
                 OptionError,"unrecognized IRI type","`%s'",iri);
+              status=MagickFalse;
               break;
             }
           }
@@ -428,7 +532,7 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
           break;
         }
       (void) ThrowMagickException(exception,GetMagickModule(),OptionError,
-        "unrecognized magick cache function","`%s'",filename);
+        "unrecognized magick cache function","`%s'",function);
       MagickCacheExit(exception);
     }
     case 'i':
@@ -438,53 +542,50 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
           /*
             Identify one or more resources in the cache repository.
           */
-          ssize_t count = 0;
-          MagickCacheResource *resources = AcquireMagickCacheResource(cache,iri);
-          MagickCacheResourceType types = GetMagickCacheResourceType(resources);
-          resources=DestroyMagickCacheResource(resources);
-          if (types != WildResourceType)
+          const char
+            *kinds[3] = { "/image/", "/blob/", "/meta/" };
+
+          int
+            k;
+
+          ssize_t
+            count = 0;
+
+          if (type != WildResourceType)
             status=IterateMagickCacheResources(cache,iri,&count,
               IdentifyResources);
           else
+            for (k=0; k < 3; k++)
             {
-              char *clone_iri = AcquireString(iri);
-              (void) SubstituteString(&clone_iri,"/*/","/image/");      
-              resources=AcquireMagickCacheResource(cache,clone_iri);
-              if (resources != (MagickCacheResource *) NULL)
+              MagickCacheResource
+                *kind_resource;
+
+              char
+                *clone_iri;
+
+              clone_iri=AcquireString(iri);
+              (void) SubstituteString(&clone_iri,"/*/",kinds[k]);
+              kind_resource=AcquireMagickCacheResource(cache,clone_iri);
+              if (kind_resource != (MagickCacheResource *) NULL)
                 {
-                  status=IterateMagickCacheResources(cache,clone_iri,&count,
-                    IdentifyResources);
-                  resources=DestroyMagickCacheResource(resources);
-                }
-              (void) SubstituteString(&clone_iri,"/image/","/blob/");      
-              resources=AcquireMagickCacheResource(cache,clone_iri);
-              if (resources != (MagickCacheResource *) NULL)
-                {
-                  status=IterateMagickCacheResources(cache,clone_iri,&count,
-                    IdentifyResources);
-                  resources=DestroyMagickCacheResource(resources);
-                }
-              (void) SubstituteString(&clone_iri,"/blob/","/meta/");      
-              resources=AcquireMagickCacheResource(cache,clone_iri);
-              if (resources != (MagickCacheResource *) NULL)
-                {
-                  status=IterateMagickCacheResources(cache,clone_iri,&count,
-                    IdentifyResources);
-                  resources=DestroyMagickCacheResource(resources);
+                  if (IterateMagickCacheResources(cache,clone_iri,&count,
+                        IdentifyResources) == MagickFalse)
+                    status=MagickFalse;
+                  kind_resource=DestroyMagickCacheResource(kind_resource);
                 }
               clone_iri=DestroyString(clone_iri);
             }
-          (void) fprintf(stderr,"identified %g resourcess\n",(double) count);
+          (void) fprintf(stderr,"identified %g resources\n",(double) count);
           if (status == MagickFalse)
             {
               (void) ThrowMagickException(exception,GetMagickModule(),
-                OptionError,"unable to identify resources","`%s'",filename);
-              ThrowMagickCacheResourceException(cache,resources);
+                OptionError,"unable to identify resources","`%s'",iri);
+              ThrowMagickCacheResourceException(cache,resource);
             }
           break;
         }
       (void) ThrowMagickException(exception,GetMagickModule(),OptionError,
-        "unrecognized magick cache function","`%s'",filename);
+        "unrecognized magick cache function","`%s'",function);
       MagickCacheExit(exception);
     }
     case 'p':
@@ -516,14 +617,8 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
               image_info=AcquireImageInfo();
               (void) CopyMagickString(image_info->filename,filename,
                 MagickPathExtent);
-              image=ReadImage(image_info,exception);
+              resource_image=ReadImage(image_info,exception);
               image_info=DestroyImageInfo(image_info);
-              if (image == (Image *) NULL)
-                {
-                  status=MagickFalse;
-                  break;
-                }
-              resource_image=CloneImageList(image,exception);
               if (resource_image == (Image *) NULL)
                 {
                   status=MagickFalse;
@@ -540,19 +635,24 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
             }
             case MetaResourceType:
             {
-              meta=(char *) FileToBlob(filename,~0UL,&extent,exception);
-              if (meta == (char *) NULL)
+              char
+                *meta_blob;
+
+              meta_blob=(char *) FileToBlob(filename,~0UL,&extent,exception);
+              if (meta_blob == (char *) NULL)
                 {
                   status=MagickFalse;
                   break;
                 }
-              status=PutMagickCacheResourceMeta(cache,resource,meta);
+              status=PutMagickCacheResourceMeta(cache,resource,meta_blob);
+              meta_blob=(char *) RelinquishMagickMemory(meta_blob);
               break;
             }
             default:
             {
               (void) ThrowMagickException(exception,GetMagickModule(),
                 OptionError,"unrecognized IRI type","`%s'",iri);
+              status=MagickFalse;
               break;
             }
           }
@@ -575,13 +675,14 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
       MagickCacheExit(exception);
     }
   }
+  CatchException(exception);
   if (passphrase != (StringInfo *) NULL)
     passphrase=DestroyStringInfo(passphrase);
   if (passkey != (StringInfo *) NULL)
     passkey=DestroyStringInfo(passkey);
   resource=DestroyMagickCacheResource(resource);
   cache=DestroyMagickCache(cache);
-  return(MagickTrue);
+  return(status);
 }
 
 static int MagickCacheMain(int argc,char **argv)
@@ -618,6 +719,8 @@ int wmain(int argc,wchar_t *argv[])
     i;
 
   utf8=NTArgvToUTF8(argc,argv);
+  if (utf8 == (char **) NULL)
+    return(1);
   status=MagickCacheMain(argc,utf8);
   for (i=0; i < argc; i++)
     utf8[i]=DestroyString(utf8[i]);

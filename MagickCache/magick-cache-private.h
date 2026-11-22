@@ -13,21 +13,32 @@
   See the License for the specific language governing permissions and
   limitations under the License.
 
-  MagickCore private utility methods.
+  MagickCache private utility methods.
 */
-#ifndef MAGICKCORE_UTILITY_PRIVATE_H
-#define MAGICKCORE_UTILITY_PRIVATE_H
+#ifndef MAGICKCORE_MAGICK_CACHE_PRIVATE_H
+#define MAGICKCORE_MAGICK_CACHE_PRIVATE_H
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <dirent.h>
+#if !defined(MAGICKCORE_WINDOWS_SUPPORT) || defined(__CYGWIN__)
+#include <unistd.h>
+#endif
 
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
 #endif
 
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <dirent.h>
-
 #define MagickCacheSentinel  ".magickcache.sentinel"
 #define MagickCacheResourceSentinel  ".magickcache.resource.sentinel"
+/*
+  Note: evaluates its arguments more than once; do not pass expressions with
+  side effects.
+*/
 #define MagickCacheMin(x,y)  (((x) < (y)) ? (x) : (y))
 
 #if !defined(O_BINARY)
@@ -49,60 +60,44 @@ extern "C" {
 static inline unsigned int CRC32(const unsigned char *message,
   const size_t length)
 {
-  ssize_t
+  size_t
     i;
-
-  static MagickBooleanType
-    crc_initial = MagickFalse;
-
-  static unsigned int
-    crc_xor[256];
 
   unsigned int
     crc;
 
   /*
-    Generate a 32-bit cyclic redundancy check for the message.
+    Generate a 32-bit cyclic redundancy check for the message.  The table-free
+    form carries no static state, so it is safe to call from multiple threads.
   */
-  if (crc_initial == MagickFalse)
-    {
-      unsigned int
-        j;
+  crc=0xFFFFFFFFU;
+  for (i=0; i < length; i++)
+  {
+    int
+      k;
 
-      unsigned int
-        alpha;
-
-      for (j=0; j < 256; j++)
-      {
-        ssize_t
-          k;
-
-        alpha=j;
-        for (k=0; k < 8; k++)
-          alpha=(alpha & 0x01) ? (0xEDB88320 ^ (alpha >> 1)) : (alpha >> 1);
-        crc_xor[j]=alpha;
-      }
-      crc_initial=MagickTrue;
-    }
-  crc=0xFFFFFFFF;
-  for (i=0; i < (ssize_t) length; i++)
-    crc=crc_xor[(crc ^ message[i]) & 0xff] ^ (crc >> 8);
-  return(crc ^ 0xFFFFFFFF);
+    crc^=(unsigned int) message[i];
+    for (k=0; k < 8; k++)
+      crc=(crc >> 1) ^ (0xEDB88320U & (0U-(crc & 0x01U)));
+  }
+  return(crc ^ 0xFFFFFFFFU);
 }
 
 static inline const struct tm *GetMagickUTCTime(const time_t *timep,
   struct tm *result)
 {
 #if defined(MAGICKCORE_HAVE_GMTIME_R)
-  (void) gmtime_r(timep,result);
+  if (gmtime_r(timep,result) == (struct tm *) NULL)
+    return((const struct tm *) NULL);
 #else
   {
     struct tm
       *my_time;
 
     my_time=gmtime(timep);
-    if (my_time != (struct tm *) NULL)
-      (void) memcpy(result,my_time,sizeof(*my_time));
+    if (my_time == (struct tm *) NULL)
+      return((const struct tm *) NULL);
+    (void) memcpy(result,my_time,sizeof(*my_time));
   }
 #endif
   return(result);
@@ -121,6 +116,8 @@ static inline wchar_t *CreateWidePath(const char *path)
     Create a wide path under Windows.
   */
   count=MultiByteToWideChar(CP_UTF8,0,path,-1,NULL,0);
+  if (count <= 0)
+    return((wchar_t *) NULL);
   if ((count > MAX_PATH) && (strncmp(path,"\\\\?\\",4) != 0) &&
       (NTLongPathsEnabled() == MagickFalse))
     {
@@ -143,6 +140,8 @@ static inline wchar_t *CreateWidePath(const char *path)
       if ((count < 5) || (count >= MAX_PATH))
         return((wchar_t *) NULL);
       wide_path=(wchar_t *) AcquireQuantumMemory(count-3,sizeof(*wide_path));
+      if (wide_path == (wchar_t *) NULL)
+        return((wchar_t *) NULL);
       wcscpy(wide_path,short_path+4);
       return(wide_path);
     }
@@ -161,10 +160,8 @@ static inline wchar_t *CreateWidePath(const char *path)
 static inline struct dirent *NTReadDirectory(DIR *entry)
 {
   int
+    length,
     status;
-
-  size_t
-    length;
 
   if (entry == (DIR *) NULL)
     return((struct dirent *) NULL);
@@ -175,7 +172,7 @@ static inline struct dirent *NTReadDirectory(DIR *entry)
         return((struct dirent *) NULL);
     }
   length=WideCharToMultiByte(CP_UTF8,0,entry->Win32FindData.cFileName,-1,
-    entry->file_info.d_name,sizeof(entry->file_info.d_name),NULL,NULL);
+    entry->file_info.d_name,(int) sizeof(entry->file_info.d_name),NULL,NULL);
   if (length == 0)
     return((struct dirent *) NULL);
   entry->firsttime=FALSE;
@@ -187,35 +184,59 @@ static inline struct dirent *NTReadDirectory(DIR *entry)
 static inline MagickBooleanType MagickCreatePath(const char *path)
 {
   char
-    *directed_path,
-    *directed_walk,
-    *p;
+    *directed_walk;
+
+  const char
+    *p,
+    *start;
 
   int
     status = 0;
 
   size_t
-    extent;
+    extent,
+    offset;
 
   struct stat
     attributes;
 
+  /*
+    Create each missing directory along the path.  The path is walked in place
+    (no strtok) so the routine is thread-safe, and a directory created by a
+    concurrent thread or process (EEXIST) is not treated as a failure.
+  */
   extent=2*strlen(path)+2;
   directed_walk=(char *) AcquireCriticalMemory(extent*sizeof(*directed_walk));
   *directed_walk='\0';
+  offset=0;
   if (*path == '/')
-    (void) ConcatenateMagickString(directed_walk,"/",extent);
-  directed_path=ConstantString(path);
-  for (p=strtok(directed_path,"/"); p != (char *) NULL; p=strtok(NULL,"/"))
+    directed_walk[offset++]='/';
+  p=path;
+  while (*p != '\0')
   {
-    (void) ConcatenateMagickString(directed_walk,p,extent);
-    (void) ConcatenateMagickString(directed_walk,"/",extent);
+    size_t
+      length;
+
+    while (*p == '/')
+      p++;
+    if (*p == '\0')
+      break;
+    start=p;
+    while ((*p != '/') && (*p != '\0'))
+      p++;
+    length=(size_t) (p-start);
+    (void) memcpy(directed_walk+offset,start,length);
+    offset+=length;
+    directed_walk[offset++]='/';
+    directed_walk[offset]='\0';
     if (GetPathAttributes(directed_walk,&attributes) == MagickFalse)
       {
+        int
+          error;
+
 #if defined(MAGICKCORE_WINDOWS_SUPPORT)
-      {
         wchar_t
-          wide_path;
+          *wide_path;
 
         wide_path=CreateWidePath(directed_walk);
         if (wide_path == (wchar_t *) NULL)
@@ -224,19 +245,21 @@ static inline MagickBooleanType MagickCreatePath(const char *path)
             break;
           }
         status=_wmkdir(wide_path);
+        error=errno;
         wide_path=(wchar_t *) RelinquishMagickMemory(wide_path);
-      }
 #else
-      status=mkdir(directed_walk,S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH);
+        status=mkdir(directed_walk,S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH);
+        error=errno;
 #endif
-      if (status < 0)
-        {
-          status=(-1);
-          break;
-        }
-    }
+        if ((status < 0) && (error == EEXIST))
+          status=0;
+        if (status < 0)
+          {
+            status=(-1);
+            break;
+          }
+      }
   }
-  directed_path=DestroyString(directed_path);
   directed_walk=DestroyString(directed_walk);
   return(status == 0 ? MagickTrue : MagickFalse);
 }
@@ -252,10 +275,10 @@ static inline int open_utf8(const char *path,int flags,mode_t mode)
    wchar_t
      *path_wide;
 
-   path_wide=create_wchar_path(path);
+   path_wide=CreateWidePath(path);
    if (path_wide == (wchar_t *) NULL)
      return(-1);
-   status=_wopen(path_wide,flags,mode);
+   status=_wopen(path_wide,flags,(int) mode);
    path_wide=(wchar_t *) RelinquishMagickMemory(path_wide);
    return(status);
 #endif
@@ -272,7 +295,7 @@ static inline int remove_utf8(const char *path)
    wchar_t
      *path_wide;
 
-   path_wide=create_wchar_path(path);
+   path_wide=CreateWidePath(path);
    if (path_wide == (wchar_t *) NULL)
      return(-1);
    status=_wremove(path_wide);

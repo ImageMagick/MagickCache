@@ -17,7 +17,7 @@
 /*
   The MagickCache provides secure methods and tools to cache images, image
   sequences, video, audio or metadata in a local folder. Any content is
-  memory-mapped for efficient retrieval.  Additional efficiences are possible
+  memory-mapped for efficient retrieval.  Additional efficiencies are possible
   by retrieving a portion of an image.  Content can persist or you can assign
   a time-to-live (TTL) to automatically expire content when the TTL is
   exceeded. MagickCache supports virtually unlimited content upwards of
@@ -28,6 +28,9 @@
 #define MAGICKCACHE_MAGICKCACHE_H
 
 #include <limits.h>
+#include <stdio.h>
+#include <sys/types.h>
+#include <time.h>
 #include <MagickCore/MagickCore.h>
 #include "MagickCache/version.h"
 

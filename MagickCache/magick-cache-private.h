@@ -53,8 +53,10 @@ extern "C" {
 
 #if defined(MAGICKCORE_WINDOWS_SUPPORT) && !defined(__CYGWIN__)
 #define close_utf8 _close
+#define MagickCacheFileMode  (_S_IREAD | _S_IWRITE)
 #else
 #define close_utf8 close
+#define MagickCacheFileMode  0666
 #endif
 
 static inline unsigned int CRC32(const unsigned char *message,
@@ -203,8 +205,14 @@ static inline MagickBooleanType MagickCreatePath(const char *path)
   /*
     Create each missing directory along the path.  The path is walked in place
     (no strtok) so the routine is thread-safe, and a directory created by a
-    concurrent thread or process (EEXIST) is not treated as a failure.
+    concurrent thread or process (EEXIST) is not treated as a failure.  An
+    existing component that is not a directory is an error (ENOTDIR).
   */
+  if ((path == (const char *) NULL) || (*path == '\0'))
+    {
+      errno=EINVAL;
+      return(MagickFalse);
+    }
   extent=2*strlen(path)+2;
   directed_walk=(char *) AcquireCriticalMemory(extent*sizeof(*directed_walk));
   *directed_walk='\0';
@@ -229,7 +237,16 @@ static inline MagickBooleanType MagickCreatePath(const char *path)
     offset+=length;
     directed_walk[offset++]='/';
     directed_walk[offset]='\0';
-    if (GetPathAttributes(directed_walk,&attributes) == MagickFalse)
+    if (GetPathAttributes(directed_walk,&attributes) != MagickFalse)
+      {
+        if (S_ISDIR(attributes.st_mode) == 0)
+          {
+            errno=ENOTDIR;
+            status=(-1);
+            break;
+          }
+      }
+    else
       {
         int
           error;
@@ -255,6 +272,7 @@ static inline MagickBooleanType MagickCreatePath(const char *path)
           status=0;
         if (status < 0)
           {
+            errno=error;
             status=(-1);
             break;
           }
@@ -284,6 +302,40 @@ static inline int open_utf8(const char *path,int flags,mode_t mode)
 #endif
 }
 
+static inline MagickBooleanType GetMagickCacheEntryAttributes(const char *path,
+  struct stat *attributes)
+{
+  /*
+    Like GetPathAttributes() but does not follow symbolic links, so a directory
+    walk cannot be lured outside the repository or into a cycle.
+  */
+#if !defined(MAGICKCORE_WINDOWS_SUPPORT) || defined(__CYGWIN__)
+  return(lstat(path,attributes) == 0 ? MagickTrue : MagickFalse);
+#else
+  return(GetPathAttributes(path,(void *) attributes));
+#endif
+}
+
+static inline int rmdir_utf8(const char *path)
+{
+#if !defined(MAGICKCORE_WINDOWS_SUPPORT) || defined(__CYGWIN__)
+  return(rmdir(path));
+#else
+   int
+     status;
+
+   wchar_t
+     *path_wide;
+
+   path_wide=CreateWidePath(path);
+   if (path_wide == (wchar_t *) NULL)
+     return(-1);
+   status=_wrmdir(path_wide);
+   path_wide=(wchar_t *) RelinquishMagickMemory(path_wide);
+   return(status);
+#endif
+}
+
 static inline int remove_utf8(const char *path)
 {
 #if !defined(MAGICKCORE_WINDOWS_SUPPORT) || defined(__CYGWIN__)
@@ -302,6 +354,68 @@ static inline int remove_utf8(const char *path)
    path_wide=(wchar_t *) RelinquishMagickMemory(path_wide);
    return(status);
 #endif
+}
+
+static inline MagickBooleanType WriteMagickCacheFileExclusive(const char *path,
+  const void *data,const size_t length)
+{
+  const unsigned char
+    *p;
+
+  int
+    error,
+    file;
+
+  MagickBooleanType
+    status;
+
+  size_t
+    i;
+
+  ssize_t
+    count;
+
+  /*
+    Create a new file and write its content.  O_EXCL makes "check that it does
+    not exist, then create it" atomic, so two concurrent writers cannot both
+    succeed; the loser gets errno == EEXIST.  On any failure the partially
+    written file (which this call created) is removed and errno is preserved.
+  */
+  if ((path == (const char *) NULL) || ((data == NULL) && (length != 0)))
+    {
+      errno=EINVAL;
+      return(MagickFalse);
+    }
+  file=open_utf8(path,O_WRONLY | O_CREAT | O_EXCL | O_BINARY,
+    MagickCacheFileMode);
+  if (file == -1)
+    return(MagickFalse);
+  p=(const unsigned char *) data;
+  error=0;
+  for (i=0; i < length; )
+  {
+    count=write(file,p+i,(size_t) MagickCacheMin(length-i,(size_t) SSIZE_MAX));
+    if (count <= 0)
+      {
+        if ((count < 0) && (errno == EINTR))
+          continue;
+        error=(count < 0) ? errno : EIO;
+        break;
+      }
+    i+=(size_t) count;
+  }
+  status=(i == length) ? MagickTrue : MagickFalse;
+  if ((close_utf8(file) == -1) && (status != MagickFalse))
+    {
+      error=errno;
+      status=MagickFalse;
+    }
+  if (status == MagickFalse)
+    {
+      (void) remove_utf8(path);
+      errno=error;
+    }
+  return(status);
 }
 
 #if defined(__cplusplus) || defined(c_plusplus)

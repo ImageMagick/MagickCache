@@ -41,6 +41,7 @@
 */
 #include <MagickCore/MagickCore.h>
 #include "MagickCache/MagickCache.h"
+#include "MagickCache/version.h"
 
 /*
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%

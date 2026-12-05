@@ -1,9 +1,12 @@
-ACLOCAL_AMFLAGS = -I m4
+# --install copies the third-party macros configure.ac uses (pkg.m4,
+# libtool.m4) into m4/, so autoreconf works on hosts that lack them and the
+# distributed tarball is self-contained.
+ACLOCAL_AMFLAGS = -I m4 --install
 
 SUBDIRS = \
-					MagickCache \
-          utilities \
-          tests
+	MagickCache \
+	utilities \
+	tests
 
 TOP_EXTRA_DIST = \
 	INSTALL.md \
@@ -13,7 +16,7 @@ TOP_EXTRA_DIST = \
 
 # Binary scripts
 bin_SCRIPTS = \
-  MagickCache/MagickCache-config
+	MagickCache/MagickCache-config
 
 # Additional files to distribute
 EXTRA_DIST = \

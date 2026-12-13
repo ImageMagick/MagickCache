@@ -14,7 +14,7 @@ $ git clone -b main https://github.com/ImageMagick/MagickCache.git MagickCache-0
 
 ```
 $ cd MagickCache-0.9.2
-$ ./configuee
+$ ./configure
 ```
 
 ## Build, Verify, and Install

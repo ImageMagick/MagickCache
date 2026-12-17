@@ -115,6 +115,57 @@ static MagickBooleanType IdentifyResources(MagickCache *cache,
   return(status);
 }
 
+static inline time_t ParseMagickTimeToLive(const char *time_to_live)
+{
+  char
+    *q;
+
+  double
+    value;
+
+  time_t
+    ttl;
+
+  /*
+    Time to live, absolute or relative, e.g. 1440, 2 hours, 3 days, ...
+  */
+  if (time_to_live == (const char *) NULL)
+    return((time_t) 0);
+  value=InterpretLocaleValue(time_to_live,&q);
+  if (q != time_to_live)
+    {
+      while (isspace((int) ((unsigned char) *q)) != 0)
+        q++;
+      if (LocaleNCompare(q,"second",6) == 0)
+        value*=1.0;
+      else if (LocaleNCompare(q,"minute",6) == 0)
+        value*=60.0;
+      else if (LocaleNCompare(q,"hour",4) == 0)
+        value*=3600.0;
+      else if (LocaleNCompare(q,"day",3) == 0)
+        value*=86400.0;
+      else if (LocaleNCompare(q,"week",4) == 0)
+        value*=604800.0;
+      else if (LocaleNCompare(q,"month",5) == 0)
+        value*=2628000.0;
+      else if (LocaleNCompare(q,"year",4) == 0)
+        value*=31536000.0;
+    }
+  if ((IsNaN(value) != 0) || (value < 0.0))
+    {
+      errno=ERANGE;
+      return((time_t) 0);
+    }
+  if (value >= (double) MAGICK_SSIZE_MAX)
+    {
+      if (value > (double) MAGICK_SSIZE_MAX)
+        errno=ERANGE;
+      return((time_t) MAGICK_SSIZE_MAX);
+    }
+  ttl=(time_t) value;
+  return(ttl);
+}
+
 static void MagickCacheUsage(char **argv,const int exit_status)
 {
   (void) fprintf(stdout,"Version: %s\n",GetMagickCacheVersion((size_t *) NULL));
@@ -279,48 +330,11 @@ do \
       else
         if (LocaleCompare(argv[i],"-ttl") == 0)
           {
-            char
-              *q;
-
-            MagickBooleanType
-              valid;
-
             /*
               Time to live, absolute or relative, e.g. 1440, 2 hours, 3 days.
             */
-            ttl=(time_t) InterpretLocaleValue(argv[++i],&q);
-            valid=((q != argv[i]) && (ttl >= 0)) ? MagickTrue : MagickFalse;
-            if (valid != MagickFalse)
-              {
-                while (isspace((int) ((unsigned char) *q)) != 0)
-                  q++;
-                if (*q == '\0')
-                  ttl*=1;
-                else
-                  if (LocaleNCompare(q,"second",6) == 0)
-                    ttl*=1;
-                  else
-                    if (LocaleNCompare(q,"minute",6) == 0)
-                      ttl*=60;
-                    else
-                      if (LocaleNCompare(q,"hour",4) == 0)
-                        ttl*=3600;
-                      else
-                        if (LocaleNCompare(q,"day",3) == 0)
-                          ttl*=86400;
-                        else
-                          if (LocaleNCompare(q,"week",4) == 0)
-                            ttl*=604800;
-                          else
-                            if (LocaleNCompare(q,"month",5) == 0)
-                              ttl*=2628000;
-                            else
-                              if (LocaleNCompare(q,"year",4) == 0)
-                                ttl*=31536000;
-                              else
-                                valid=MagickFalse;
-              }
-            if (valid == MagickFalse)
+            ttl=ParseMagickTimeToLive(argv[++i]);
+            if (errno == ERANGE)
               {
                 (void) ThrowMagickException(exception,GetMagickModule(),
                   OptionError,"invalid time-to-live","`%s'",argv[i]);

@@ -453,6 +453,7 @@ static MagickBooleanType MagickCacheCLI(int argc,char **argv,
     blob_resource=DestroyMagickCacheResource(blob_resource);
   if (cache != (MagickCache *) NULL)
     cache=DestroyMagickCache(cache);
+  passkey=DestroyStringInfo(passkey);
 
   /*
     Unit tests accounting.

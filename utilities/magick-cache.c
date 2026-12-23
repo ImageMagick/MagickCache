@@ -116,55 +116,160 @@ static MagickBooleanType IdentifyResources(MagickCache *cache,
   return(status);
 }
 
-static inline time_t ParseMagickTimeToLive(const char *time_to_live)
+static MagickBooleanType ParseMagickTimeToLive(const char *time_to_live,
+  time_t *ttl)
 {
+  static const struct
+  {
+    const char
+      *name;
+
+    double
+      seconds;
+  } units[] =
+  {
+    { "second", 1.0 },
+    { "minute", 60.0 },
+    { "hour", 3600.0 },
+    { "day", 86400.0 },
+    { "week", 604800.0 },
+    { "month", 2628000.0 },
+    { "year", 31536000.0 }
+  };
+
   char
     *q;
 
   double
     value;
 
-  time_t
-    ttl;
+  size_t
+    i;
 
   /*
-    Time to live, absolute or relative, e.g. 1440, 2 hours, 3 days, ...
+    Time to live, e.g. 1440 (seconds), 2 hours, 3 days, ...  Reject anything
+    else: a zero time to live means "never expires", so it must not be what a
+    typo turns into.
   */
-  if (time_to_live == (const char *) NULL)
-    return((time_t) 0);
+  *ttl=(time_t) 0;
   value=InterpretLocaleValue(time_to_live,&q);
-  if (q != time_to_live)
+  if (q == time_to_live)
+    return(MagickFalse);
+  while (isspace((int) ((unsigned char) *q)) != 0)
+    q++;
+  if (*q != '\0')
     {
-      while (isspace((int) ((unsigned char) *q)) != 0)
-        q++;
-      if (LocaleNCompare(q,"second",6) == 0)
-        value*=1.0;
-      else if (LocaleNCompare(q,"minute",6) == 0)
-        value*=60.0;
-      else if (LocaleNCompare(q,"hour",4) == 0)
-        value*=3600.0;
-      else if (LocaleNCompare(q,"day",3) == 0)
-        value*=86400.0;
-      else if (LocaleNCompare(q,"week",4) == 0)
-        value*=604800.0;
-      else if (LocaleNCompare(q,"month",5) == 0)
-        value*=2628000.0;
-      else if (LocaleNCompare(q,"year",4) == 0)
-        value*=31536000.0;
+      for (i=0; i < (sizeof(units)/sizeof(units[0])); i++)
+      {
+        size_t
+          length;
+
+        length=strlen(units[i].name);
+        if (LocaleNCompare(q,units[i].name,length) != 0)
+          continue;
+        q+=length;
+        if ((*q == 's') || (*q == 'S'))
+          q++;
+        while (isspace((int) ((unsigned char) *q)) != 0)
+          q++;
+        value*=units[i].seconds;
+        break;
+      }
+      if (*q != '\0')
+        return(MagickFalse);
     }
   if ((IsNaN(value) != 0) || (value < 0.0))
-    {
-      errno=ERANGE;
-      return((time_t) 0);
-    }
+    return(MagickFalse);
   if (value >= (double) MAGICK_SSIZE_MAX)
     {
       if (value > (double) MAGICK_SSIZE_MAX)
-        errno=ERANGE;
-      return((time_t) MAGICK_SSIZE_MAX);
+        return(MagickFalse);
+      *ttl=(time_t) MAGICK_SSIZE_MAX;
+      return(MagickTrue);
     }
-  ttl=(time_t) value;
-  return(ttl);
+  *ttl=(time_t) value;
+  if ((double) *ttl < value)
+    (*ttl)++;  /* round up: half a second is not "never expires" */
+  return(MagickTrue);
+}
+
+static MagickBooleanType EncipherResourceImages(Image *images,
+  const StringInfo *passphrase,ExceptionInfo *exception)
+{
+  Image
+    *next;
+
+  /*
+    PasskeyEncipherImage() scrambles a single image: visit the entire list or
+    all but the first frame of an image sequence is stored in the clear.
+  */
+  for (next=images; next != (Image *) NULL; next=GetNextImageInList(next))
+    if (PasskeyEncipherImage(next,passphrase,exception) == MagickFalse)
+      return(MagickFalse);
+  return(MagickTrue);
+}
+
+static MagickBooleanType DecipherResourceImages(Image *images,
+  const StringInfo *passphrase,ExceptionInfo *exception)
+{
+  Image
+    *next;
+
+  /*
+    Frames that were never scrambled (e.g. the trailing frames of a sequence
+    stored by an earlier release) carry no cipher properties: leave them be.
+  */
+  for (next=images; next != (Image *) NULL; next=GetNextImageInList(next))
+  {
+    if (GetImageProperty(next,"cipher:type",exception) == (const char *) NULL)
+      continue;
+    if (PasskeyDecipherImage(next,passphrase,exception) == MagickFalse)
+      return(MagickFalse);
+  }
+  return(MagickTrue);
+}
+
+static MagickBooleanType ExtractResourceImages(Image **images,
+  const char *extract,ExceptionInfo *exception)
+{
+  Image
+    *next;
+
+  MagickStatusType
+    flags;
+
+  RectangleInfo
+    geometry;
+
+  /*
+    Crop (the geometry has an offset) or resize each image, as ReadImage() does
+    for an extract geometry.
+  */
+  for (next=(*images); next != (Image *) NULL; next=GetNextImageInList(next))
+  {
+    Image
+      *extract_image;
+
+    (void) memset(&geometry,0,sizeof(geometry));
+    flags=ParseAbsoluteGeometry(extract,&geometry);
+    if ((next->columns == geometry.width) && (next->rows == geometry.height))
+      continue;
+    if ((flags & (XValue | YValue)) != 0)
+      extract_image=CropImage(next,&geometry,exception);
+    else
+      {
+        (void) ParseRegionGeometry(next,extract,&geometry,exception);
+        if ((geometry.width == 0) || (geometry.height == 0))
+          continue;
+        extract_image=ResizeImage(next,geometry.width,geometry.height,
+          next->filter,exception);
+      }
+    if (extract_image == (Image *) NULL)
+      return(MagickFalse);
+    ReplaceImageInList(&next,extract_image);
+    *images=GetFirstImageInList(next);
+  }
+  return(MagickTrue);
 }
 
 static void MagickCacheUsage(char **argv,const int exit_status)
@@ -175,9 +280,9 @@ static void MagickCacheUsage(char **argv,const int exit_status)
   (void) fprintf(stdout,"Usage: %s [-passkey filename] "
     "[delete | expire | identify] path iri\n",*argv);
   (void) fprintf(stdout,"Usage: %s [-passkey filename] [-passphrase filename]"
-    " [-extract geometry] [-ttl seconds] get path iri filename\n",*argv);
+    " [-extract geometry] get path iri filename\n",*argv);
   (void) fprintf(stdout,"Usage: %s [-passkey filename] [-passphrase filename]"
-    " [-ttl seconds] put path iri filename\n",*argv);
+    " [-ttl time] put path iri filename\n",*argv);
   exit(exit_status);
 }
 
@@ -206,8 +311,9 @@ do \
   description=GetMagickCacheException(cache,&severity); \
   if (description != (char *) NULL) \
     { \
-      (void) FormatLocaleFile(stderr,"%s %s %lu %s\n",GetMagickModule(), \
-        description); \
+      if (*description != '\0') \
+        (void) FormatLocaleFile(stderr,"%s %s %lu %s\n",GetMagickModule(), \
+          description); \
       description=(char *) DestroyString(description); \
     } \
 } while (0)
@@ -226,8 +332,9 @@ do \
       description=GetMagickCacheResourceException(resource,&severity); \
       if (description != (char *) NULL) \
         { \
-          (void) FormatLocaleFile(stderr,"%s %s %lu %s\n",GetMagickModule(), \
-            description); \
+          if (*description != '\0') \
+            (void) FormatLocaleFile(stderr,"%s %s %lu %s\n", \
+              GetMagickModule(),description); \
           description=(char *) DestroyString(description); \
         } \
     } \
@@ -334,8 +441,7 @@ do \
             /*
               Time to live, absolute or relative, e.g. 1440, 2 hours, 3 days.
             */
-            ttl=ParseMagickTimeToLive(argv[++i]);
-            if (errno == ERANGE)
+            if (ParseMagickTimeToLive(argv[++i],&ttl) == MagickFalse)
               {
                 (void) ThrowMagickException(exception,GetMagickModule(),
                   OptionError,"invalid time-to-live","`%s'",argv[i]);
@@ -495,7 +601,20 @@ do \
               Image
                 *write_image;
 
-              image=GetMagickCacheResourceImage(cache,resource,extract);
+              MagickBooleanType
+                defer_extract;
+
+              /*
+                Pixels are scrambled as a function of their position, so a
+                scrambled image must be deciphered whole, then extracted.
+              */
+              defer_extract=(passphrase != (StringInfo *) NULL) &&
+                (extract != (char *) NULL) &&
+                (IsGeometry(extract) != MagickFalse) &&
+                (IsSceneGeometry(extract,MagickFalse) == MagickFalse) ?
+                MagickTrue : MagickFalse;
+              image=GetMagickCacheResourceImage(cache,resource,
+                defer_extract != MagickFalse ? (const char *) NULL : extract);
               if (image == (Image *) NULL)
                 {
                   status=MagickFalse;
@@ -508,7 +627,10 @@ do \
                   break;
                 }
               if (passphrase != (StringInfo *) NULL)
-                status=PasskeyDecipherImage(write_image,passphrase,exception);
+                status=DecipherResourceImages(write_image,passphrase,
+                  exception);
+              if ((status != MagickFalse) && (defer_extract != MagickFalse))
+                status=ExtractResourceImages(&write_image,extract,exception);
               if (status != MagickFalse)
                 {
                   image_info=AcquireImageInfo();
@@ -558,7 +680,7 @@ do \
             Identify one or more resources in the cache repository.
           */
           const char
-            *kinds[3] = { "/image/", "/blob/", "/meta/" };
+            *kinds[3] = { "/image", "/blob", "/meta" };
 
           int
             k;
@@ -570,25 +692,35 @@ do \
             status=IterateMagickCacheResources(cache,iri,&count,
               IdentifyResources);
           else
-            for (k=0; k < 3; k++)
             {
-              MagickCacheResource
-                *kind_resource;
+              int
+                missing = 0;
 
-              char
-                *clone_iri;
+              /*
+                The type component of the IRI is "*".  It is not an error if a
+                path exists for some of the resource types only.
+              */
+              for (k=0; k < 3; k++)
+              {
+                char
+                  *kind_iri;
 
-              clone_iri=AcquireString(iri);
-              (void) SubstituteString(&clone_iri,"/*/",kinds[k]);
-              kind_resource=AcquireMagickCacheResource(cache,clone_iri);
-              if (kind_resource != (MagickCacheResource *) NULL)
-                {
-                  if (IterateMagickCacheResources(cache,clone_iri,&count,
-                        IdentifyResources) == MagickFalse)
-                    status=MagickFalse;
-                  kind_resource=DestroyMagickCacheResource(kind_resource);
-                }
-              clone_iri=DestroyString(clone_iri);
+                kind_iri=AcquireString(iri);
+                *strchr(kind_iri,'/')='\0';
+                (void) ConcatenateString(&kind_iri,kinds[k]);
+                (void) ConcatenateString(&kind_iri,strchr(iri,'/')+2);
+                if (IterateMagickCacheResources(cache,kind_iri,&count,
+                      IdentifyResources) == MagickFalse)
+                  {
+                    if (errno == ENOENT)
+                      missing++;
+                    else
+                      status=MagickFalse;
+                  }
+                kind_iri=DestroyString(kind_iri);
+              }
+              if (missing == 3)
+                status=MagickFalse;
             }
           (void) fprintf(stderr,"identified %g resources\n",(double) count);
           if (status == MagickFalse)
@@ -640,7 +772,7 @@ do \
                   break;
                 }
               if (passphrase != (StringInfo *) NULL)
-                status=PasskeyEncipherImage(resource_image,passphrase,
+                status=EncipherResourceImages(resource_image,passphrase,
                   exception);
               if (status != MagickFalse)
                 status=PutMagickCacheResourceImage(cache,resource,
@@ -659,7 +791,18 @@ do \
                   status=MagickFalse;
                   break;
                 }
-              status=PutMagickCacheResourceMeta(cache,resource,meta_blob);
+              if (strlen(meta_blob) != extent)
+                {
+                  /*
+                    Metadata is a C string: do not silently truncate it.
+                  */
+                  (void) ThrowMagickException(exception,GetMagickModule(),
+                    OptionError,"metadata is not text, use a blob resource",
+                    "`%s'",filename);
+                  status=MagickFalse;
+                }
+              else
+                status=PutMagickCacheResourceMeta(cache,resource,meta_blob);
               meta_blob=(char *) RelinquishMagickMemory(meta_blob);
               break;
             }

@@ -1,14 +1,17 @@
 prefix=@prefix@
 exec_prefix=@exec_prefix@
 libdir=@libdir@
-includedir=@includedir@/MagickCache
-includearchdir=@includedir@/MagickCache
+includedir=@includedir@
 libname=MagickCache
- 
+
+# MagickCache.h includes MagickCore/MagickCore.h: compile with
+#   pkg-config --cflags --libs MagickCache MagickCore
+# MagickCore is deliberately not listed under Requires.  ImageMagick queries
+# this file when it is itself being built, and must not pick up the headers and
+# library of a previously installed release.
 Name: MagickCache
 Description: MagickCache - C API for MagickCache
 URL: https://github.com/ImageMagick/MagickCache
 Version: @PACKAGE_BASE_VERSION@
-Cflags: -I${includearchdir} -I${includedir} @MAGICKCACHE_PCFLAGS@
+Cflags: -I${includedir} -I${includedir}/MagickCache @MAGICKCACHE_PCFLAGS@
 Libs: -L${libdir} -l${libname}
-Libs.private: -L${libdir} -l${libname}

@@ -359,6 +359,10 @@ target_alias = @target_alias@
 top_build_prefix = @top_build_prefix@
 top_builddir = @top_builddir@
 top_srcdir = @top_srcdir@
+
+# version.h is generated in the build tree; the other headers are in the source
+# tree.
+AM_CPPFLAGS = -I$(top_builddir) -I$(top_srcdir)
 AM_CFLAGS = $(MAGICKCORE_CFLAGS)
 
 # The libraries to build

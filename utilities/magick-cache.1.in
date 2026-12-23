@@ -1,27 +1,109 @@
-.TH magick-cache 1 "Date: 2021/01/10 01:00:00" "ImageMagick"
+.TH magick-cache 1 "@PACKAGE_RELEASE_DATE@" "MagickCache @PACKAGE_BASE_VERSION@" "User Commands"
 .SH NAME
-magick-cache \- The Magick Cache stores and retrieves images efficiently within milliseconds with a small memory footprint.
+magick-cache \- store and retrieve images, blobs, and metadata in a local repository
 .SH SYNOPSIS
-.TP
-\fBmagick-cache\fP [\fI-passkey filename\fP] \fIcreate\fP \fIpath\fP
-\fBmagick-cache\fP [\fI-passkey filename\fP] [\fIdelete | expire | identify\fP] [\fIpath\fP] \fIiri\fP
-\fBmagick-cache\fP [\fI-passkey filename\fP] [\fI-passphrase filename\fP] [\fI-ttl time\fP] [\fI-extract geometry\fP] get [\fIpath\fP] \fIiri\fP \fIfilename\fP
-\fBmagick-cache\fP [\fI-passkey filename\fP] [\fI-passphrase filename\fP] [\fI-ttl time\fP put \fIpath\fP \fIiri\fP \fIfilename\fP
-.SH OVERVIEW
-magick-cache \- is a tool to cache images, image sequences,
-video, audio or metadata in a local folder. Any content is memory-mapped for
-efficient retrieval.  Additional efficiences are possible by retrieving a
-portion of an image.  Content can persist or you can assign a time-to-live
-(TTL) to automatically expire content when the TTL is exceeded. MagickCache
-supports virtually unlimited content upwards of billions of images making it
-suitable as a web image service.
-
-For more information about the magick-cache command, point your browser to file://@DOCUMENTATION_PATH@/www/magick-cache.html or http://imagemagick.org/script/magick-cache.php.
+.B magick-cache
+[\fB\-passkey\fR \fIfilename\fR]
+.B create
+.I path
+.PP
+.B magick-cache
+[\fB\-passkey\fR \fIfilename\fR]
+.BR delete | expire | identify
+.I path iri
+.PP
+.B magick-cache
+[\fB\-passkey\fR \fIfilename\fR]
+[\fB\-passphrase\fR \fIfilename\fR]
+[\fB\-extract\fR \fIgeometry\fR]
+.B get
+.I path iri filename
+.PP
+.B magick-cache
+[\fB\-passkey\fR \fIfilename\fR]
+[\fB\-passphrase\fR \fIfilename\fR]
+[\fB\-ttl\fR \fItime\fR]
+.B put
+.I path iri filename
 .SH DESCRIPTION
-  \-passkey passkey       passkey file
-  \-passphrase passphrase passphrase file
-  \-extract geometry      extract or resize the image
-  \-ttl time              time to live in seconds or neumonics, e.g. "2 days"
-
+.B magick-cache
+stores images, image sequences, video, audio, and metadata in a repository, a
+directory of the local file system.
+Content is memory\-mapped for efficient retrieval, and a portion of an image
+can be retrieved on its own.
+Content persists unless it is assigned a time\-to\-live.
+.PP
+A resource is identified by an
+.IR iri ,
+.IR project / type / resource\-path ,
+where
+.I type
+is
+.BR image ,
+.BR blob ,
+or
+.BR meta .
+.SH COMMANDS
+.TP
+.B create
+Create a repository.
+.TP
+.B put
+Store a file as a resource.  An existing resource is not overwritten.
+.TP
+.B get
+Retrieve a resource to a file.
+.TP
+.B identify
+List the resources at or below the
+.IR iri .
+The type may be the wildcard
+.BR * .
+.TP
+.B expire
+Delete the resources at or below the
+.I iri
+whose time\-to\-live has elapsed.
+.TP
+.B delete
+Delete the resources at or below the
+.IR iri .
+An
+.I iri
+of
+.B /
+deletes the content of the entire repository.
+.SH OPTIONS
+Options precede the command.
+.TP
+.BI \-passkey " filename"
+Read the passkey, which identifies you as the owner of a resource or of the
+repository, from this file.  Every byte counts, including a trailing newline.
+.TP
+.BI \-passphrase " filename"
+Scramble, or restore, image content with the passphrase in this file.
+.TP
+.BI \-extract " geometry"
+Crop the image if the geometry has an offset, e.g. 100x100+0+0, otherwise
+resize it, e.g. 100x100.
+.TP
+.BI \-ttl " time"
+The time\-to\-live: a number of seconds, or a number and a unit from
+.B seconds
+to
+.BR years ,
+e.g. "2 days".  The default, 0, never expires.
+.SH EXIT STATUS
+0 on success, 1 on failure.
+.SH EXAMPLES
+.nf
+magick\-cache \-passkey ~/.passkey create /opt/dmr
+magick\-cache \-passkey ~/.passkey \-ttl "2 days" put /opt/dmr movies/image/cast photo.jpg
+magick\-cache \-passkey ~/.passkey \-extract 100x100 get /opt/dmr movies/image/cast thumb.png
+magick\-cache \-passkey ~/.passkey identify /opt/dmr 'movies/*/cast'
+.fi
+.SH SEE ALSO
+https://github.com/ImageMagick/MagickCache
 .SH COPYRIGHT
-\fBCopyright @ 1999 ImageMagick Studio LLC. Additional copyrights and licenses apply to this software, see file://@DOCUMENTATION_PATH@/www/license.html or http://imagemagick.org/script/license.php\fP
+Copyright @ 1999 ImageMagick Studio LLC.  See
+https://imagemagick.org/script/license.php.

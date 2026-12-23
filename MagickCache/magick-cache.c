@@ -102,7 +102,8 @@ struct _MagickCache
     *random_info;
 
   MagickBooleanType
-    debug;
+    debug,
+    owner;  /* the passkey is the one the repository was created with */
 
   size_t
     signature;
@@ -110,6 +111,9 @@ struct _MagickCache
 
 struct _MagickCacheResource
 {
+  const MagickCache
+    *preloaded;  /* properties just read from this cache; valid for one use */
+
   MagickCacheResourceType
     resource_type;
 
@@ -158,7 +162,6 @@ struct ResourceNode
     *path;
 
   struct ResourceNode
-    *previous,
     *next;
 };
 
@@ -215,6 +218,41 @@ static MagickBooleanType GetMagickCacheSentinel(MagickCache *cache,
   (void) memcpy(cache->digest,p,strlen(cache->digest));
   p+=strlen(cache->digest);
   return(MagickTrue);
+}
+
+static MagickBooleanType IsMagickCacheOwner(const MagickCache *cache)
+{
+  char
+    *digest;
+
+  MagickBooleanType
+    status;
+
+  StringInfo
+    *key;
+
+  /*
+    Is this the passkey the repository was created with?  The digest covers
+    the passkey and the repository nonce.  Repositories created by earlier
+    releases also covered the path exactly as typed at creation; accept that
+    form too.
+  */
+  key=CloneStringInfo(cache->passkey);
+  ConcatenateStringInfo(key,cache->nonce);
+  digest=StringInfoToDigest(key);
+  key=DestroyStringInfo(key);
+  status=strcmp(cache->digest,digest) == 0 ? MagickTrue : MagickFalse;
+  digest=DestroyString(digest);
+  if (status != MagickFalse)
+    return(status);
+  key=StringToStringInfo(cache->path);
+  ConcatenateStringInfo(key,cache->passkey);
+  ConcatenateStringInfo(key,cache->nonce);
+  digest=StringInfoToDigest(key);
+  key=DestroyStringInfo(key);
+  status=strcmp(cache->digest,digest) == 0 ? MagickTrue : MagickFalse;
+  digest=DestroyString(digest);
+  return(status);
 }
 
 static inline unsigned int GetMagickCacheSignature(const StringInfo *nonce)
@@ -321,6 +359,7 @@ MagickExport MagickCache *AcquireMagickCache(const char *path,
       return((MagickCache *) NULL);
     }
   sentinel=RelinquishMagickMemory(sentinel);
+  cache->owner=IsMagickCacheOwner(cache);
   return(cache);
 }
 
@@ -497,8 +536,7 @@ MagickExport size_t GetMagickCacheResourceExtent(
 %    o passkey: the MagickCache passkey.
 */
 
-static StringInfo *SetMagickCacheSentinel(const char *path,
-  const StringInfo *passkey)
+static StringInfo *SetMagickCacheSentinel(const StringInfo *passkey)
 {
   char
     *digest;
@@ -529,9 +567,14 @@ static StringInfo *SetMagickCacheSentinel(const char *path,
   p+=sizeof(signature);
   (void) memcpy(p,GetStringInfoDatum(key_info),MagickCacheNonceExtent);
   p+=MagickCacheNonceExtent;
-  cache_key=StringToStringInfo(path);
+  /*
+    Do not hash the path: the owner must still be recognized after the
+    repository is moved, or when it is named differently (./dmr, /opt/dmr/).
+  */
   if (passkey != (const StringInfo *) NULL)
-    ConcatenateStringInfo(cache_key,passkey);
+    cache_key=CloneStringInfo(passkey);
+  else
+    cache_key=AcquireStringInfo(0);
   ConcatenateStringInfo(cache_key,key_info);
   digest=StringInfoToDigest(cache_key);
   cache_key=DestroyStringInfo(cache_key);
@@ -576,7 +619,7 @@ MagickExport MagickBooleanType CreateMagickCache(const char *path,
   sentinel_path=AcquireString(path);
   (void) ConcatenateString(&sentinel_path,"/");
   (void) ConcatenateString(&sentinel_path,MagickCacheSentinel);
-  meta=SetMagickCacheSentinel(path,passkey);
+  meta=SetMagickCacheSentinel(passkey);
   status=WriteMagickCacheFileExclusive(sentinel_path,GetStringInfoDatum(meta),
     GetStringInfoLength(meta));
   error=errno;
@@ -1011,14 +1054,10 @@ MagickExport MagickBooleanType GetMagickCacheResource(MagickCache *cache,
   MagickCacheResource *resource)
 {
   char
-    *digest,
     *path;
 
   size_t
     extent;
-
-  StringInfo
-    *passkey;
 
   struct stat
     attributes;
@@ -1041,6 +1080,15 @@ MagickExport MagickBooleanType GetMagickCacheResource(MagickCache *cache,
       (void) ThrowMagickException(resource->exception,GetMagickModule(),
         CacheError,"invalid resource IRI","`%s'","");
       return(MagickFalse);
+    }
+  if (resource->preloaded == cache)
+    {
+      /*
+        IterateMagickCacheResources() read this resource immediately before it
+        invoked the callback; do not read it again.
+      */
+      resource->preloaded=(const MagickCache *) NULL;
+      return(MagickTrue);
     }
   path=AcquireString(cache->path);
   (void) ConcatenateString(&path,"/");
@@ -1076,14 +1124,8 @@ MagickExport MagickBooleanType GetMagickCacheResource(MagickCache *cache,
     }
   path=DestroyString(path);
   sentinel=RelinquishMagickMemory(sentinel);
-  passkey=StringToStringInfo(cache->path);
-  ConcatenateStringInfo(passkey,cache->passkey);
-  ConcatenateStringInfo(passkey,cache->nonce);
-  digest=StringInfoToDigest(passkey);
-  passkey=DestroyStringInfo(passkey);
-  if (strcmp(cache->digest,digest) != 0)
+  if (cache->owner == MagickFalse)
     SetMagickCacheResourceID(cache,resource);
-  digest=DestroyString(digest);
   /*
     Verify resource exists.
   */
@@ -1101,6 +1143,15 @@ MagickExport MagickBooleanType GetMagickCacheResource(MagickCache *cache,
     }
   resource->timestamp=(time_t) attributes.st_ctime;
   resource->extent=(size_t) attributes.st_size;
+  if (resource->resource_type == ImageResourceType)
+    {
+      /*
+        The pixels of an image live in a companion file.
+      */
+      (void) ConcatenateString(&path,".cache");
+      if (GetPathAttributes(path,&attributes) > 0)
+        resource->extent+=(size_t) attributes.st_size;
+    }
   path=DestroyString(path);
   return(MagickTrue);
 }
@@ -1566,6 +1617,8 @@ MagickExport Image *GetMagickCacheResourceImage(MagickCache *cache,
   if (strlen(path) > (MagickPathExtent-2))
     {
       path=DestroyString(path);
+      (void) ThrowMagickException(resource->exception,GetMagickModule(),
+        CacheError,"resource path too long","`%s'",resource->iri);
       errno=ENAMETOOLONG;
       return((Image *) NULL);
     }
@@ -1670,12 +1723,6 @@ MagickExport char *GetMagickCacheResourceMeta(MagickCache *cache,
   (void) ConcatenateString(&path,resource->iri);
   (void) ConcatenateString(&path,"/");
   (void) ConcatenateString(&path,resource->id);
-  if (strlen(path) > (MagickPathExtent-2))
-    {
-      path=DestroyString(path);
-      errno=ENAMETOOLONG;
-      return((char *) NULL);
-    }
   status=ResourceToBlob(resource,path,MagickTrue);
   path=DestroyString(path);
   if (status == MagickFalse)
@@ -1857,13 +1904,13 @@ MagickExport size_t GetMagickCacheResourceVersion(
 %  GetMagickCacheTimestamp() returns the timestamp associated with the cache
 %  repository.
 %
-%  The format of the GetMagickCacheResource method is:
+%  The format of the GetMagickCacheTimestamp method is:
 %
-%      time_t GetMagickCacheResourceTimestamp(const MagickCache *cache)
+%      time_t GetMagickCacheTimestamp(const MagickCache *cache)
 %
 %  A description of each parameter follows:
 %
-%    o resource: the resource.
+%    o cache: the cache repository.
 %
 */
 MagickExport time_t GetMagickCacheTimestamp(const MagickCache *cache)
@@ -2040,14 +2087,22 @@ MagickExport MagickBooleanType IsMagickCacheResourceExpired(MagickCache *cache,
 %  The format of the IterateMagickCacheResources method is:
 %
 %      MagickBooleanType IterateMagickCacheResources(MagickCache *cache,
-%        const char *iri,MagickBooleanType (*callback)(MagickCache *cache,
+%        const char *iri,const void *context,
+%        MagickBooleanType (*callback)(MagickCache *cache,
 %        MagickCacheResource *resource,const void *context))
 %
 %  A description of each parameter follows:
 %
 %    o cache: the cache repository.
 %
-%    o iri: the IRI.
+%    o iri: visit the resources at or below this IRI.  NULL, "" or "/" visits
+%      the entire repository.  MagickFalse is returned, with errno set to
+%      ENOENT, if there is no such path.
+%
+%    o context: passed to the callback unchanged.
+%
+%    o callback: called once per resource, in no particular order.  It may
+%      delete the resource it is given.
 %
 */
 
@@ -2090,11 +2145,43 @@ static MagickBooleanType IsValidMagickCacheIRI(const char *iri,
     if (((length == 1) && (start[0] == '.')) ||
         ((length == 2) && (start[0] == '.') && (start[1] == '.')))
       return(MagickFalse);
+    /*
+      The sentinel names are reserved: as an IRI component they would collide
+      with the bookkeeping files of the repository or of another resource.
+    */
+    if (((length == strlen(MagickCacheSentinel)) &&
+         (LocaleNCompare(start,MagickCacheSentinel,length) == 0)) ||
+        ((length == strlen(MagickCacheResourceSentinel)) &&
+         (LocaleNCompare(start,MagickCacheResourceSentinel,length) == 0)))
+      return(MagickFalse);
     components++;
     if (*p == '/')
       p++;
   }
   return(components >= minimum ? MagickTrue : MagickFalse);
+}
+
+static struct ResourceNode *AcquireResourceNode(const char *path,
+  struct ResourceNode *next)
+{
+  size_t
+    length;
+
+  struct ResourceNode
+    *node;
+
+  node=(struct ResourceNode *) AcquireCriticalMemory(sizeof(*node));
+  length=strlen(path)+1;
+  node->path=(char *) AcquireCriticalMemory(length*sizeof(*node->path));
+  (void) memcpy(node->path,path,length);
+  node->next=next;
+  return(node);
+}
+
+static struct ResourceNode *DestroyResourceNode(struct ResourceNode *node)
+{
+  node->path=(char *) RelinquishMagickMemory(node->path);
+  return((struct ResourceNode *) RelinquishMagickMemory(node));
 }
 
 MagickExport MagickBooleanType IterateMagickCacheResources(MagickCache *cache,
@@ -2111,7 +2198,12 @@ MagickExport MagickBooleanType IterateMagickCacheResources(MagickCache *cache,
   DIR
     *directory;
 
+  int
+    error = 0;
+
   MagickBooleanType
+    is_directory,
+    is_root = MagickTrue,
     status,
     terminated;
 
@@ -2123,15 +2215,16 @@ MagickExport MagickBooleanType IterateMagickCacheResources(MagickCache *cache,
 
   struct ResourceNode
     *head,
-    *node,
-    *p,
-    *q;
+    *node;
 
   struct stat
     attributes;
 
   /*
-    Walk the repository breadth-first, invoking the callback once per resource.
+    Walk the repository depth-first, invoking the callback once per resource.
+    Only directories still to be visited are held in memory, each in a string
+    of its exact length (AcquireString() would reserve MagickPathExtent bytes
+    more per directory).
   */
   assert(cache != (MagickCache *) NULL);
   assert(cache->signature == MagickCacheSignature);
@@ -2149,91 +2242,113 @@ MagickExport MagickBooleanType IterateMagickCacheResources(MagickCache *cache,
     }
   status=MagickTrue;
   terminated=MagickFalse;
-  head=(struct ResourceNode *) AcquireCriticalMemory(sizeof(*head));
-  (void) memset(head,0,sizeof(*head));
-  head->path=AcquireString(cache->path);
+  path=AcquireString(cache->path);
   if (*tail != '\0')
     {
-      (void) ConcatenateString(&head->path,"/");
-      (void) ConcatenateString(&head->path,tail);
+      (void) ConcatenateString(&path,"/");
+      (void) ConcatenateString(&path,tail);
     }
   tail=DestroyString(tail);
-  q=head;
-  for (p=head; (p != (struct ResourceNode *) NULL) &&
-       (terminated == MagickFalse); p=p->next)
+  head=AcquireResourceNode(path,(struct ResourceNode *) NULL);
+  path=DestroyString(path);
+  while (head != (struct ResourceNode *) NULL)
   {
-    directory=opendir(p->path);
-    if (directory == (DIR *) NULL)
+    node=head;
+    head=head->next;
+    if (terminated != MagickFalse)
       {
-        if (p == head)
-          {
-            status=MagickFalse;
-            break;
-          }
+        node=DestroyResourceNode(node);
         continue;
       }
+    directory=opendir(node->path);
+    if (directory == (DIR *) NULL)
+      {
+        if (is_root != MagickFalse)
+          {
+            error=errno;
+            status=MagickFalse;
+          }
+        is_root=MagickFalse;
+        node=DestroyResourceNode(node);
+        continue;
+      }
+    is_root=MagickFalse;
+    path=AcquireString(node->path);
+    (void) ConcatenateString(&path,"/");
+    length=strlen(path);
     while ((entry=readdir(directory)) != (struct dirent *) NULL)
     {
+      MagickBooleanType
+        is_sentinel;
+
       if ((strcmp(entry->d_name,".") == 0) || (strcmp(entry->d_name,"..") == 0))
         continue;
-      path=AcquireString(p->path);
-      (void) ConcatenateString(&path,"/");
-      (void) ConcatenateString(&path,entry->d_name);
-      if (GetMagickCacheEntryAttributes(path,&attributes) == MagickFalse)
+      is_sentinel=strcmp(entry->d_name,MagickCacheResourceSentinel) == 0 ?
+        MagickTrue : MagickFalse;
+#if defined(DT_DIR) && defined(DT_REG) && defined(DT_UNKNOWN)
+      /*
+        Most file systems report the entry type, which spares an lstat().
+      */
+      if ((entry->d_type != DT_UNKNOWN) && (entry->d_type != DT_DIR) &&
+          ((entry->d_type != DT_REG) || (is_sentinel == MagickFalse)))
+        continue;
+      is_directory=entry->d_type == DT_DIR ? MagickTrue : MagickFalse;
+      if (entry->d_type == DT_UNKNOWN)
+#endif
         {
-          path=DestroyString(path);
-          continue;
-        }
-      if (S_ISDIR(attributes.st_mode) != 0)
-        {
-          node=(struct ResourceNode *) AcquireCriticalMemory(sizeof(*node));
-          (void) memset(node,0,sizeof(*node));
-          node->path=path;
-          node->previous=q;
-          q->next=node;
-          q=q->next;
-          continue;
-        }
-      path=DestroyString(path);
-      if ((S_ISREG(attributes.st_mode) != 0) &&
-          (strcmp(entry->d_name,MagickCacheResourceSentinel) == 0))
-        {
-          MagickCacheResource
-            *resource;
-
-          /*
-            The directory holding the sentinel is the resource; its IRI is the
-            directory path relative to the repository.
-          */
-          resource_iri=p->path+strlen(cache->path);
-          while (*resource_iri == '/')
-            resource_iri++;
-          if (*resource_iri == '\0')
+          path[length]='\0';
+          (void) ConcatenateString(&path,entry->d_name);
+          if (GetMagickCacheEntryAttributes(path,&attributes) == MagickFalse)
             continue;
-          resource=AcquireMagickCacheResource(cache,resource_iri);
-          if (GetMagickCacheResource(cache,resource) != MagickFalse)
+          is_directory=S_ISDIR(attributes.st_mode) != 0 ? MagickTrue :
+            MagickFalse;
+          if ((is_directory == MagickFalse) &&
+              ((S_ISREG(attributes.st_mode) == 0) ||
+               (is_sentinel == MagickFalse)))
+            continue;
+        }
+      if (is_directory != MagickFalse)
+        {
+          path[length]='\0';
+          (void) ConcatenateString(&path,entry->d_name);
+          head=AcquireResourceNode(path,head);
+          continue;
+        }
+      {
+        MagickCacheResource
+          *resource;
+
+        /*
+          The directory holding the sentinel is the resource; its IRI is the
+          directory path relative to the repository.
+        */
+        resource_iri=node->path+strlen(cache->path);
+        while (*resource_iri == '/')
+          resource_iri++;
+        if (*resource_iri == '\0')
+          continue;
+        resource=AcquireMagickCacheResource(cache,resource_iri);
+        if (GetMagickCacheResource(cache,resource) != MagickFalse)
+          {
+            resource->preloaded=cache;
             if (callback(cache,resource,context) == MagickFalse)
               {
+                error=errno;
                 terminated=MagickTrue;
                 status=MagickFalse;
               }
-          resource=DestroyMagickCacheResource(resource);
-          if (terminated != MagickFalse)
-            break;
-        }
+          }
+        resource=DestroyMagickCacheResource(resource);
+        if (terminated != MagickFalse)
+          break;
+      }
     }
+    path=DestroyString(path);
     (void) closedir(directory);
+    node=DestroyResourceNode(node);
   }
-  /*
-    Free resources.
-  */
-  for ( ; q != (struct ResourceNode *) NULL; )
-  {
-    node=q;
-    q=q->previous;
-    node->path=DestroyString(node->path);
-    node=(struct ResourceNode *) RelinquishMagickMemory(node);
-  }
+  if (status == MagickFalse)
+    errno=error;
   return(status);
 }
 
@@ -2302,45 +2417,49 @@ static StringInfo *SetMagickCacheResourceSentinel(
   return(meta);
 }
 
-MagickExport MagickBooleanType PutMagickCacheResource(MagickCache *cache,
+static MagickBooleanType PrepareMagickCacheResource(MagickCache *cache,
   MagickCacheResource *resource)
 {
   char
     *path;
 
-  MagickBooleanType
-    status;
-
-  StringInfo
-    *meta;
+  struct stat
+    attributes;
 
   /*
-    Create the resource path as defined by the IRI.
+    Create the resource path as defined by the IRI and assign a resource ID.
   */
-  assert(cache != (MagickCache *) NULL);
-  assert(cache->signature == MagickCacheSignature);
-  assert(resource != (MagickCacheResource *) NULL);
-  assert(resource->signature == MagickCacheSignature);
+  resource->preloaded=(const MagickCache *) NULL;
+  if (resource->iri == (char *) NULL)
+    {
+      (void) ThrowMagickException(resource->exception,GetMagickModule(),
+        CacheError,"invalid resource IRI","`%s'","");
+      return(MagickFalse);
+    }
   if (resource->resource_type == WildResourceType)
     {
       (void) ThrowMagickException(resource->exception,GetMagickModule(),
-        CacheError,"cannot put a wildcard resource","`%s'",resource->iri !=
-        (char *) NULL ? resource->iri : "");
+        CacheError,"cannot put a wildcard resource","`%s'",resource->iri);
       return(MagickFalse);
     }
-  status=GetMagickCacheResource(cache,resource);
-  if (status != MagickFalse)
+  path=AcquireString(cache->path);
+  (void) ConcatenateString(&path,"/");
+  (void) ConcatenateString(&path,resource->iri);
+  (void) ConcatenateString(&path,"/");
+  (void) ConcatenateString(&path,MagickCacheResourceSentinel);
+  if (GetMagickCacheEntryAttributes(path,&attributes) != MagickFalse)
     {
+      /*
+        Fail early, before any content is written.  This is an optimization:
+        PublishMagickCacheResource() is what guarantees exclusivity.
+      */
+      path=DestroyString(path);
       (void) ThrowMagickException(resource->exception,GetMagickModule(),
         CacheError,"cannot overwrite resource","`%s'",resource->iri);
+      errno=EEXIST;
       return(MagickFalse);
     }
-  if (resource->iri == (char *) NULL)
-    return(MagickFalse);
-  /*
-    The resource does not exist yet; discard the lookup failure.
-  */
-  ClearMagickException(resource->exception);
+  path=DestroyString(path);
   path=AcquireString(cache->path);
   (void) ConcatenateString(&path,"/");
   (void) ConcatenateString(&path,resource->iri);
@@ -2351,41 +2470,77 @@ MagickExport MagickBooleanType PutMagickCacheResource(MagickCache *cache,
       path=DestroyString(path);
       return(MagickFalse);
     }
+  path=DestroyString(path);
+  SetMagickCacheResourceID(cache,resource);
+  if (strlen(resource->id) != MagickCacheDigestExtent)
+    {
+      PruneMagickCacheDirectories(cache,resource->iri);
+      return(MagickFalse);
+    }
+  return(MagickTrue);
+}
+
+static MagickBooleanType PublishMagickCacheResource(MagickCache *cache,
+  MagickCacheResource *resource)
+{
+  char
+    *path;
+
+  int
+    error;
+
+  MagickBooleanType
+    status;
+
+  StringInfo
+    *meta;
+
   /*
     Export the MagickCache resource metadata.  The sentinel is created with
     O_EXCL so that of two concurrent puts to the same IRI exactly one wins;
     a check-then-write would let the second silently replace the first
     sentinel and orphan the first writer's content.
   */
+  path=AcquireString(cache->path);
+  (void) ConcatenateString(&path,"/");
+  (void) ConcatenateString(&path,resource->iri);
   (void) ConcatenateString(&path,"/");
   (void) ConcatenateString(&path,MagickCacheResourceSentinel);
-  SetMagickCacheResourceID(cache,resource);
-  if (strlen(resource->id) != MagickCacheDigestExtent)
-    {
-      path=DestroyString(path);
-      PruneMagickCacheDirectories(cache,resource->iri);
-      return(MagickFalse);
-    }
   meta=SetMagickCacheResourceSentinel(resource);
   status=WriteMagickCacheFileExclusive(path,GetStringInfoDatum(meta),
     GetStringInfoLength(meta));
+  error=errno;
   meta=DestroyStringInfo(meta);
+  path=DestroyString(path);
   if (status == MagickFalse)
     {
-      int
-        error;
-
-      error=errno;
       (void) ThrowMagickException(resource->exception,GetMagickModule(),
         CacheError,error == EEXIST ? "cannot overwrite resource" :
         "cannot put resource","`%s'",resource->iri);
-      PruneMagickCacheDirectories(cache,resource->iri);
       errno=error;
     }
-  path=DestroyString(path);
   return(status);
 }
-
+
+MagickExport MagickBooleanType PutMagickCacheResource(MagickCache *cache,
+  MagickCacheResource *resource)
+{
+  MagickBooleanType
+    status;
+
+  assert(cache != (MagickCache *) NULL);
+  assert(cache->signature == MagickCacheSignature);
+  assert(resource != (MagickCacheResource *) NULL);
+  assert(resource->signature == MagickCacheSignature);
+  status=PrepareMagickCacheResource(cache,resource);
+  if (status == MagickFalse)
+    return(MagickFalse);
+  status=PublishMagickCacheResource(cache,resource);
+  if (status == MagickFalse)
+    PruneMagickCacheDirectories(cache,resource->iri);
+  return(status);
+}
+
 /*
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %                                                                             %
@@ -2397,20 +2552,21 @@ MagickExport MagickBooleanType PutMagickCacheResource(MagickCache *cache,
 %                                                                             %
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %
-%  PutMagickCacheResource() puts a blob resource in the MagickCache identified
-%  by its IRI.  If the IRI already exists, an exception is returned.
+%  PutMagickCacheResourceBlob() puts a blob resource in the MagickCache
+%  identified by its IRI.  If the IRI already exists, an exception is returned.
 %
-%  The format of the PutMagickCacheResource method is:
+%  The format of the PutMagickCacheResourceBlob method is:
 %
 %      MagickBooleanType PutMagickCacheResourceBlob(MagickCache *cache,
-%        const MagickCacheResource *resource,const size_t extent,
-%        const void blob)
+%        MagickCacheResource *resource,const size_t extent,const void *blob)
 %
 %  A description of each parameter follows:
 %
 %    o cache: the cache repository.
 %
 %    o resource: the resource.
+%
+%    o extent: the length of the blob in bytes.
 %
 %    o blob: the blob.
 %
@@ -2423,8 +2579,9 @@ static void RollbackMagickCacheResource(const MagickCache *cache,
     *path;
 
   /*
-    Undo a partially completed put: remove the resource sentinel, any data
-    file, and the now empty directories so no orphaned entry is left behind.
+    Undo a put that was not published: remove this put's content, whose name
+    is unique to it, and any now empty directories.  The sentinel is never
+    touched: if one exists, it belongs to a concurrent put that won.
   */
   path=AcquireString(cache->path);
   (void) ConcatenateString(&path,"/");
@@ -2433,13 +2590,6 @@ static void RollbackMagickCacheResource(const MagickCache *cache,
   (void) ConcatenateString(&path,resource->id);
   (void) remove_utf8(path);
   (void) ConcatenateString(&path,".cache");
-  (void) remove_utf8(path);
-  path=DestroyString(path);
-  path=AcquireString(cache->path);
-  (void) ConcatenateString(&path,"/");
-  (void) ConcatenateString(&path,resource->iri);
-  (void) ConcatenateString(&path,"/");
-  (void) ConcatenateString(&path,MagickCacheResourceSentinel);
   (void) remove_utf8(path);
   path=DestroyString(path);
   PruneMagickCacheDirectories(cache,resource->iri);
@@ -2463,7 +2613,7 @@ MagickExport MagickBooleanType PutMagickCacheResourceBlob(MagickCache *cache,
   assert(resource->signature == MagickCacheSignature);
   if ((blob == (const void *) NULL) && (extent != 0))
     return(MagickFalse);
-  status=PutMagickCacheResource(cache,resource);
+  status=PrepareMagickCacheResource(cache,resource);
   if (status == MagickFalse)
     return(MagickFalse);
   path=AcquireString(cache->path);
@@ -2473,6 +2623,12 @@ MagickExport MagickBooleanType PutMagickCacheResourceBlob(MagickCache *cache,
   (void) ConcatenateString(&path,resource->id);
   status=BlobToFile(path,blob,extent,resource->exception);
   path=DestroyString(path);
+  /*
+    Publish only once the content is complete: a reader never sees a partial
+    resource, and an interrupted put does not block the IRI.
+  */
+  if (status != MagickFalse)
+    status=PublishMagickCacheResource(cache,resource);
   if (status == MagickFalse)
     RollbackMagickCacheResource(cache,resource);
   return(status);
@@ -2542,7 +2698,7 @@ MagickExport MagickBooleanType PutMagickCacheResourceImage(MagickCache *cache,
     }
   resource->columns=image->columns;
   resource->rows=image->rows;
-  status=PutMagickCacheResource(cache,resource);
+  status=PrepareMagickCacheResource(cache,resource);
   if (status == MagickFalse)
     return(status);
   path=AcquireString(cache->path);
@@ -2573,6 +2729,12 @@ MagickExport MagickBooleanType PutMagickCacheResourceImage(MagickCache *cache,
   status=WriteImages(image_info,images,images->filename,resource->exception);
   images=DestroyImageList(images);
   image_info=DestroyImageInfo(image_info);
+  /*
+    Publish only once the content is complete: a reader never sees a partial
+    resource, and an interrupted put does not block the IRI.
+  */
+  if (status != MagickFalse)
+    status=PublishMagickCacheResource(cache,resource);
   if (status == MagickFalse)
     RollbackMagickCacheResource(cache,resource);
   return(status);
@@ -2624,7 +2786,7 @@ MagickExport MagickBooleanType PutMagickCacheResourceMeta(MagickCache *cache,
   assert(resource->signature == MagickCacheSignature);
   if (properties == (const char *) NULL)
     return(MagickFalse);
-  status=PutMagickCacheResource(cache,resource);
+  status=PrepareMagickCacheResource(cache,resource);
   if (status == MagickFalse)
     return(MagickFalse);
   path=AcquireString(cache->path);
@@ -2634,6 +2796,12 @@ MagickExport MagickBooleanType PutMagickCacheResourceMeta(MagickCache *cache,
   (void) ConcatenateString(&path,resource->id);
   status=BlobToFile(path,properties,strlen(properties)+1,resource->exception);
   path=DestroyString(path);
+  /*
+    Publish only once the content is complete: a reader never sees a partial
+    resource, and an interrupted put does not block the IRI.
+  */
+  if (status != MagickFalse)
+    status=PublishMagickCacheResource(cache,resource);
   if (status == MagickFalse)
     RollbackMagickCacheResource(cache,resource);
   return(status);
@@ -2668,6 +2836,7 @@ MagickExport MagickBooleanType SetMagickCacheResourceIRI(MagickCache *cache,
   MagickCacheResource *resource,const char *iri)
 {
   char
+    *canonical_iri,
     *project,
     *type;
 
@@ -2693,7 +2862,14 @@ MagickExport MagickBooleanType SetMagickCacheResourceIRI(MagickCache *cache,
         iri : "");
       return(MagickFalse);
     }
-  p=iri;
+  /*
+    The IRI is hashed into the resource ID, so "a/blob/b/" and "a/blob/b" must
+    be the same resource: drop the trailing slash.
+  */
+  canonical_iri=ConstantString(iri);
+  if (canonical_iri[strlen(canonical_iri)-1] == '/')
+    canonical_iri[strlen(canonical_iri)-1]='\0';
+  p=canonical_iri;
   q=strchr(p,'/');
   /*
     Size the project buffer from the IRI itself: AcquireString("") holds only
@@ -2723,11 +2899,13 @@ MagickExport MagickBooleanType SetMagickCacheResourceIRI(MagickCache *cache,
               CacheError,"unknown resource type","`%s'",type);
             project=DestroyString(project);
             type=DestroyString(type);
+            canonical_iri=DestroyString(canonical_iri);
             return(MagickFalse);
           }
+  resource->preloaded=(const MagickCache *) NULL;
   if (resource->iri != (char *) NULL)
     resource->iri=DestroyString(resource->iri);
-  resource->iri=ConstantString(iri);
+  resource->iri=canonical_iri;
   if (resource->project != (char *) NULL)
     resource->project=DestroyString(resource->project);
   resource->project=project;
@@ -2772,6 +2950,7 @@ MagickExport void SetMagickCacheResourceTTL(MagickCacheResource *resource,
 {
   assert(resource != (MagickCacheResource *) NULL);
   assert(resource->signature == MagickCacheSignature);
+  resource->preloaded=(const MagickCache *) NULL;
   resource->ttl=ttl;
 }
 

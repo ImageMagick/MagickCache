@@ -49,6 +49,7 @@
 */
 
 #include <MagickCore/studio.h>
+#include <MagickCore/MagickCore.h>
 #include "MagickCache/MagickCache.h"
 
 /*

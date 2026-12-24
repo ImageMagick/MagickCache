@@ -180,11 +180,11 @@ static MagickBooleanType ParseMagickTimeToLive(const char *time_to_live,
     }
   if ((IsNaN(value) != 0) || (value < 0.0))
     return(MagickFalse);
-  if (value >= (double) MAGICK_SSIZE_MAX)
+  if (value >= (double) SSIZE_MAX)
     {
-      if (value > (double) MAGICK_SSIZE_MAX)
+      if (value > (double) SSIZE_MAX)
         return(MagickFalse);
-      *ttl=(time_t) MAGICK_SSIZE_MAX;
+      *ttl=(time_t) SSIZE_MAX;
       return(MagickTrue);
     }
   *ttl=(time_t) value;

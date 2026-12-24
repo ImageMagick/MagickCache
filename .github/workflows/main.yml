@@ -1,0 +1,38 @@
+on:
+  push:
+    branches:
+    - main
+  pull_request:
+    branches:
+    - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+name: Main
+jobs:
+  build_linux:
+    name: Build Linux x64
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:26.04
+
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y autoconf automake build-essential git libmagickcore-dev libtool pkg-config
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure MagickCache
+        run: |
+          autoreconf -fiv
+          ./configure
+
+      - name: Build MagickCache
+        run: |
+          make
